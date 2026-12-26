@@ -1,0 +1,450 @@
+
+import logging
+import sqlite3
+import re
+import os
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup
+)
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+    filters
+)
+
+# ========== SOZLAMALAR ==========
+
+import os
+TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = 5732526168
+DB_NAME = "cinemax.db"
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ========== BAZA ==========
+
+def init_db():
+    with sqlite3.connect(DB_NAME) as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS movies (
+                code TEXT PRIMARY KEY,
+                chat_id INTEGER,
+                message_id INTEGER,
+                title TEXT
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS channels (
+                chat_id INTEGER PRIMARY KEY,
+                title TEXT,
+                join_url TEXT,
+                username TEXT
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                name TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+
+
+def get_storage():
+    with sqlite3.connect(DB_NAME) as db:
+        row = db.execute(
+            "SELECT value FROM settings WHERE name='storage'"
+        ).fetchone()
+        return int(row[0]) if row else None
+
+
+def set_storage(chat_id):
+    with sqlite3.connect(DB_NAME) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO settings VALUES (?, ?)",
+            ("storage", str(chat_id))
+        )
+
+
+def save_movie(code, chat_id, message_id, title):
+    with sqlite3.connect(DB_NAME) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO movies VALUES (?, ?, ?, ?)",
+            (code, chat_id, message_id, title)
+        )
+
+
+def find_movie(code):
+    with sqlite3.connect(DB_NAME) as db:
+        return db.execute(
+            "SELECT chat_id, message_id, title FROM movies WHERE code=?",
+            (code,)
+        ).fetchone()
+
+
+# ========== ADMIN TEKSHIRUVI ==========
+
+def is_admin(user_id):
+    return user_id == ADMIN_ID
+
+
+# ========== MAJBURIY OBUNA ==========
+
+async def subscription_status(bot, user_id):
+    with sqlite3.connect(DB_NAME) as db:
+        channels = db.execute(
+            "SELECT chat_id, title, join_url FROM channels"
+        ).fetchall()
+
+    missing = []
+
+    for chat_id, title, join_url in channels:
+        try:
+            member = await bot.get_chat_member(chat_id, user_id)
+
+            if member.status not in ("member", "administrator", "creator"):
+                if not (member.status == "restricted" and member.is_member):
+                    missing.append((title, join_url))
+
+        except Exception:
+            logger.exception("Obunani tekshirishda xatolik")
+            missing.append((title, join_url))
+
+    return missing
+
+
+def subscription_keyboard(missing):
+    buttons = []
+
+    for title, url in missing:
+        buttons.append([
+            InlineKeyboardButton(
+                f"📢 {title}",
+                url=url
+            )
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            "✅ Obunani tekshirish",
+            callback_data="check_subs"
+        )
+    ])
+
+    return InlineKeyboardMarkup(buttons)
+
+
+# ========== START ==========
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    missing = await subscription_status(
+        context.bot,
+        update.effective_user.id
+    )
+
+    if missing:
+        await update.message.reply_text(
+            "🎬 CinemaXbot ga xush kelibsiz!\n\n"
+            "Kinolarni olish uchun quyidagi kanallarga obuna bo'ling:",
+            reply_markup=subscription_keyboard(missing)
+        )
+    else:
+        await update.message.reply_text(
+            "🎬 Xush kelibsiz!\n\n"
+            "Kerakli kinoning kodini yuboring."
+        )
+
+
+# ========== OBUNANI QAYTA TEKSHIRISH ==========
+
+async def check_subs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    missing = await subscription_status(
+        context.bot,
+        query.from_user.id
+    )
+
+    if missing:
+        await query.edit_message_text(
+            "❌ Siz hali barcha kanallarga obuna bo'lmagansiz.\n"
+            "Avval obuna bo'ling:",
+            reply_markup=subscription_keyboard(missing)
+        )
+    else:
+        await query.edit_message_text(
+            "✅ Obuna tasdiqlandi!\n\n"
+            "Endi kino kodini yuboring. 🎬"
+        )
+
+
+# ========== KINO KANALINI KUZATISH ==========
+
+async def channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.channel_post
+
+    if not msg:
+        return
+
+    # Faqat video yoki video fayllar
+    is_video = bool(msg.video) or bool(
+        msg.document
+        and msg.document.mime_type
+        and msg.document.mime_type.startswith("video/")
+    )
+
+    if not is_video:
+        return
+
+    caption = msg.caption or ""
+
+    match = re.search(
+        r"(?:kod|code)\s*[:#\-]?\s*(\d+)",
+        caption,
+        re.IGNORECASE
+    )
+
+    if not match:
+        logger.info("Video captionida kino kodi topilmadi")
+        return
+
+    code = match.group(1)
+    storage_id = get_storage()
+
+    # Birinchi mos video maxfiy kino omborini belgilaydi
+    if storage_id is None:
+        set_storage(msg.chat.id)
+        storage_id = msg.chat.id
+
+    # Boshqa kanallardagi videolarni qabul qilmaymiz
+    if msg.chat.id != storage_id:
+        return
+
+    save_movie(
+        code,
+        msg.chat.id,
+        msg.message_id,
+        caption
+    )
+
+    logger.info("Kino saqlandi: %s", code)
+
+
+# ========== KINO QIDIRISH ==========
+
+async def search_movie(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text:
+        return
+
+    code = update.message.text.strip()
+
+    if not code.isdigit():
+        await update.message.reply_text(
+            "❌ Iltimos, faqat kino kodini yuboring."
+        )
+        return
+
+    missing = await subscription_status(
+        context.bot,
+        update.effective_user.id
+    )
+
+    if missing:
+        await update.message.reply_text(
+            "❌ Avval barcha kanallarga obuna bo'ling:",
+            reply_markup=subscription_keyboard(missing)
+        )
+        return
+
+    movie = find_movie(code)
+
+    if not movie:
+        await update.message.reply_text(
+            "❌ Bunday kodli kino topilmadi."
+        )
+        return
+
+    chat_id, message_id, title = movie
+
+    try:
+        await context.bot.copy_message(
+            chat_id=update.effective_chat.id,
+            from_chat_id=chat_id,
+            message_id=message_id
+        )
+
+    except Exception:
+        logger.exception("Videoni yuborishda xatolik")
+        await update.message.reply_text(
+            "❌ Kinoni yuborishda xatolik yuz berdi."
+        )
+
+
+# ========== ADMIN BUYRUQLARI ==========
+
+async def add_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    if len(context.args) < 2:
+        await update.message.reply_text(
+            "Foydalanish:\n"
+            "/addchannel @kanal https://t.me/kanal"
+        )
+        return
+
+    identifier = context.args[0]
+    join_url = context.args[1]
+
+    try:
+        chat = await context.bot.get_chat(identifier)
+
+        bot_member = await context.bot.get_chat_member(
+            chat.id,
+            context.bot.id
+        )
+
+        if bot_member.status not in ("administrator", "creator"):
+            await update.message.reply_text(
+                "❌ Avval botni shu kanalga administrator qiling."
+            )
+            return
+
+        with sqlite3.connect(DB_NAME) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO channels VALUES (?, ?, ?, ?)",
+                (
+                    chat.id,
+                    chat.title or identifier,
+                    join_url,
+                    chat.username
+                )
+            )
+
+        await update.message.reply_text(
+            f"✅ {chat.title} majburiy obuna kanali qo'shildi!"
+        )
+
+    except Exception:
+        logger.exception("Kanal qo'shishda xatolik")
+        await update.message.reply_text(
+            "❌ Kanalni qo'shib bo'lmadi. "
+            "Username, havola va bot adminligini tekshiring."
+        )
+
+
+async def remove_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    if not context.args:
+        await update.message.reply_text(
+            "Foydalanish: /removechannel @kanal"
+        )
+        return
+
+    identifier = context.args[0]
+
+    try:
+        chat = await context.bot.get_chat(identifier)
+        chat_id = chat.id
+    except Exception:
+        try:
+            chat_id = int(identifier)
+        except ValueError:
+            await update.message.reply_text("❌ Kanal topilmadi.")
+            return
+
+    with sqlite3.connect(DB_NAME) as db:
+        result = db.execute(
+            "DELETE FROM channels WHERE chat_id=?",
+            (chat_id,)
+        )
+
+    if result.rowcount:
+        await update.message.reply_text("✅ Kanal o'chirildi.")
+    else:
+        await update.message.reply_text("❌ Bunday kanal ro'yxatda yo'q.")
+
+
+async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    with sqlite3.connect(DB_NAME) as db:
+        channels = db.execute(
+            "SELECT title, chat_id FROM channels"
+        ).fetchall()
+
+    if not channels:
+        await update.message.reply_text(
+            "Hozircha majburiy obuna kanallari yo'q."
+        )
+        return
+
+    text = "📢 Majburiy obuna kanallari:\n\n"
+
+    for title, chat_id in channels:
+        text += f"• {title} — {chat_id}\n"
+
+    await update.message.reply_text(text)
+
+
+async def admin_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    await update.message.reply_text(
+        "🛠 ADMIN BUYRUQLARI\n\n"
+        "/addchannel @kanal havola — kanal qo'shish\n"
+        "/removechannel @kanal — kanal o'chirish\n"
+        "/channels — kanallar ro'yxati\n"
+    )
+
+
+# ========== BOTNI ISHGA TUSHIRISH ==========
+
+def main():
+    init_db()
+
+    app = Application.builder().token(TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("addchannel", add_channel))
+    app.add_handler(CommandHandler("removechannel", remove_channel))
+    app.add_handler(CommandHandler("channels", list_channels))
+    app.add_handler(CommandHandler("admin", admin_help))
+
+    app.add_handler(
+        CallbackQueryHandler(check_subs, pattern="^check_subs$")
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.CHANNEL,
+            channel_post
+        )
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            search_movie
+        )
+    )
+
+    print("CinemaXbot ishga tushdi!")
+
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
